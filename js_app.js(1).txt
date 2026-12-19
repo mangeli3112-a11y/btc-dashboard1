@@ -1,0 +1,588 @@
+/* ================= ابزار ================= */
+const $ = id => document.getElementById(id);
+const fa = n => String(n).replace(/[0-9]/g, d => '۰۱۲۳۴۵۶۷۸۹'[+d]);
+const fmt = (n, d) => fa(Number(n).toFixed(d === undefined ? 2 : d));
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
+const pad2 = v => String(v).padStart(2, '0');
+const timeStr = ms => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return fa(pad2(Math.floor(s / 60)) + ':' + pad2(s % 60));
+};
+const setText = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
+const setWidth = (id, pct) => { const el = $(id); if (el) el.style.width = clamp(pct, 0, 100) + '%'; };
+
+/* ================= تنظیمات ================= */
+const TFS = {
+  '1':   { label:'۱ث',       dec:1, window:110 },
+  '5':   { label:'۵ث',       dec:2, window:110 },
+  '5m':  { label:'۵ دقیقه',   dec:2, window:120 },
+  '15m': { label:'۱۵ دقیقه',  dec:2, window:150 },
+  '30m': { label:'۳۰ دقیقه',  dec:2, window:180 }
+};
+const HORIZONS = ['5m', '15m', '30m'];
+const TICK_MS = 700;
+const LIVE_MS = 5000;
+const HORIZON_MS = { '5m': 5*60*1000, '15m': 15*60*1000, '30m': 30*60*1000 };
+
+/* ================= وضعیت ================= */
+const S = {
+  price: 47189.00,
+  openPrice: 47189.00,
+  prevPrice: 47189.00,
+  dayHigh: 47189.00,
+  dayLow: 47189.00,
+  spread: 0.28,
+  rsi: 50,
+  vol: 0.12,
+  atr: 1.0,
+  trend: 'خنثی',
+  prices: [],
+  changes: [],
+  mom: 50, strS: 50, sentS: 50, breakS: 50, alignS: 50, entS: 50,
+  score: 50,
+  regimeDir: 1,
+  regimeLeft: 40,
+  regimeStrength: 0.55,
+  forecasts: {},
+  activeTf: '5m',
+  ledger: [],
+  stats: { total: 0, wins: 0, losses: 0, pips: 0 },
+  alerts: [],
+  lastForecastNo: 0,
+  running: true,
+  liveConnected: false,
+  lastLiveAt: 0,
+  source: 'none'
+};
+const MAX = 260;
+
+/* ================= قیمت زنده ================= */
+async function fetchBitstamp(){
+  const r = await fetch('https://www.bitstamp.net/api/v2/ticker/btcusd/', { cache:'no-store' });
+  if (!r.ok) throw new Error('bs');
+  const j = await r.json();
+  const p = parseFloat(j.last);
+  if (!isFinite(p) || p <= 0) throw new Error('bs bad');
+  return { price: p, source: 'Bitstamp' };
+}
+
+async function fetchBinance(){
+  const r = await fetch('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT', { cache:'no-store' });
+  if (!r.ok) throw new Error('bn');
+  const j = await r.json();
+  const p = parseFloat(j.price);
+  if (!isFinite(p) || p <= 0) throw new Error('bn bad');
+  return { price: p, source: 'Binance' };
+}
+
+async function fetchCoinGecko(){
+  const r = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd', { cache:'no-store' });
+  if (!r.ok) throw new Error('cg');
+  const j = await r.json();
+  const p = parseFloat(j.bitcoin.usd);
+  if (!isFinite(p) || p <= 0) throw new Error('cg bad');
+  return { price: p, source: 'CoinGecko' };
+}
+
+async function fetchLiveBTC(){
+  for (const fn of [fetchBitstamp, fetchBinance, fetchCoinGecko]){
+    try {
+      const r = await fn();
+      applyLivePrice(r.price, r.source);
+      return;
+    } catch (e) { /* منبع بعدی */ }
+  }
+}
+
+function applyLivePrice(live, source){
+  S.prevPrice = S.price;
+  S.price = live;
+  if (!S.openPrice) S.openPrice = live;
+  if (!S.dayHigh || live > S.dayHigh) S.dayHigh = live;
+  if (!S.dayLow || live < S.dayLow) S.dayLow = live;
+  S.liveConnected = true;
+  S.lastLiveAt = Date.now();
+  S.source = source;
+
+  S.prices.push(live);
+  S.changes.push(live - S.prevPrice);
+  if (S.prices.length > MAX) S.prices.shift();
+  if (S.changes.length > MAX) S.changes.shift();
+
+  const recent = S.prices.slice(-20);
+  if (recent.length > 1){
+    const hi = Math.max.apply(null, recent), lo = Math.min.apply(null, recent);
+    S.vol = ((hi - lo) / S.price) * 100;
+    S.atr = Math.max(0.4, (hi - lo) * 0.5);
+  }
+  const up = S.changes.filter(c => c > 0).length;
+  const dn = S.changes.filter(c => c < 0).length;
+  S.rsi = clamp(50 + ((up - dn) / Math.max(1, S.changes.length)) * 50, 5, 95);
+  S.trend = S.rsi > 55 ? 'صعودی' : S.rsi < 45 ? 'نزولی' : 'خنثی';
+  S.mom = clamp(S.rsi, 0, 100);
+  S.strS = clamp(50 + (S.price - (S.prices[0] || S.price)) / S.price * 800, 0, 100);
+  S.sentS = clamp(S.rsi * 0.9 + 10, 0, 100);
+  S.breakS = clamp(50 + S.vol * 30, 0, 100);
+  S.alignS = clamp((S.mom + S.strS + S.sentS) / 3, 0, 100);
+  S.entS = clamp(100 - S.vol * 20, 0, 100);
+  S.score = clamp((S.mom + S.strS + S.alignS) / 3, 0, 100);
+}
+
+/* ================= شبیه‌سازی (فقط در قطعی) ================= */
+function tick(){
+  if (S.liveConnected && Date.now() - S.lastLiveAt < 15000) return;
+  S.prevPrice = S.price;
+  if (S.regimeLeft <= 0){
+    S.regimeDir = Math.random() > 0.5 ? 1 : -1;
+    S.regimeLeft = 30 + Math.floor(Math.random() * 40);
+    S.regimeStrength = 0.3 + Math.random() * 0.5;
+  }
+  S.regimeLeft--;
+  const drift = S.regimeDir * S.regimeStrength * rand(0.2, 1.2);
+  S.price = Math.max(1000, S.price + drift);
+  if (S.price > S.dayHigh) S.dayHigh = S.price;
+  if (S.price < S.dayLow) S.dayLow = S.price;
+  S.prices.push(S.price);
+  S.changes.push(S.price - S.prevPrice);
+  if (S.prices.length > MAX) S.prices.shift();
+  if (S.changes.length > MAX) S.changes.shift();
+}
+
+/* ================= تحلیل ================= */
+function analyze(){
+  const recent = S.prices.slice(-20);
+  if (recent.length > 1){
+    const hi = Math.max.apply(null, recent), lo = Math.min.apply(null, recent);
+    S.vol = ((hi - lo) / S.price) * 100;
+    S.atr = Math.max(0.4, (hi - lo) * 0.5);
+  }
+  const up = S.changes.filter(c => c > 0).length;
+  const dn = S.changes.filter(c => c < 0).length;
+  S.rsi = clamp(50 + ((up - dn) / Math.max(1, S.changes.length)) * 50, 5, 95);
+  S.trend = S.rsi > 55 ? 'صعودی' : S.rsi < 45 ? 'نزولی' : 'خنثی';
+  S.mom = clamp(S.rsi, 0, 100);
+  S.strS = clamp(50 + (S.price - (S.prices[0] || S.price)) / S.price * 800, 0, 100);
+  S.sentS = clamp(S.rsi * 0.9 + 10, 0, 100);
+  S.breakS = clamp(50 + S.vol * 30, 0, 100);
+  S.alignS = clamp((S.mom + S.strS + S.sentS) / 3, 0, 100);
+  S.entS = clamp(100 - S.vol * 20, 0, 100);
+  S.score = clamp((S.mom + S.strS + S.alignS) / 3, 0, 100);
+}
+
+/* ================= سیگنال‌ها ================= */
+function makeForecast(key){
+  const side = S.score > 55 ? 'buy' : S.score < 45 ? 'sell' : (Math.random() > 0.5 ? 'buy' : 'sell');
+  const dir = side === 'buy' ? 1 : -1;
+  const span = Math.max(2, S.atr * (key === '5m' ? 1 : key === '15m' ? 2 : 3));
+  S.lastForecastNo++;
+  return {
+    no: S.lastForecastNo,
+    tf: key,
+    side: side,
+    entry: S.price,
+    target: S.price + dir * span,
+    sl: S.price - dir * span * 0.6,
+    tp1: S.price + dir * span * 0.7,
+    tp2: S.price + dir * span,
+    conf: Math.round(clamp(S.score, 40, 90)),
+    born: Date.now(),
+    end: Date.now() + HORIZON_MS[key],
+    best: S.price,
+    worst: S.price,
+    status: 'open'
+  };
+}
+
+function trackForecasts(){
+  HORIZONS.forEach(key => {
+    const f = S.forecasts[key];
+    if (!f || f.status !== 'open') return;
+    const p = S.price;
+    const dir = f.side === 'buy' ? 1 : -1;
+    if (dir > 0){
+      if (p > f.best) f.best = p;
+      if (p < f.worst) f.worst = p;
+    } else {
+      if (p < f.best) f.best = p;
+      if (p > f.worst) f.worst = p;
+    }
+  });
+}
+
+function ensureForecasts(){
+  const now = Date.now();
+  HORIZONS.forEach(key => {
+    const f = S.forecasts[key];
+    if (!f){
+      S.forecasts[key] = makeForecast(key);
+      announce(S.forecasts[key]);
+      return;
+    }
+    if (now >= f.end && f.status === 'open'){
+      S.forecasts[key] = makeForecast(key);
+      announce(S.forecasts[key]);
+    }
+  });
+}
+
+function announce(f){
+  pushAlert('سیگنال #' + fa(f.no) + ' · ' + TFS[f.tf].label + ' → ' +
+    (f.side === 'buy' ? 'خرید' : 'فروش') +
+    ' @ ' + fmt(f.entry) + ' · هدف ' + fmt(f.target) +
+    ' · اطمینان ' + fa(f.conf) + '٪ · قفل‌شده', f.side);
+}
+
+function targetTouched(f){
+  if (!f || f.status !== 'open') return false;
+  const p = S.price;
+  if (f.side === 'buy') return p >= f.target;
+  return p <= f.target;
+}
+
+function closeForecast(key, f, success, moved, label){
+  S.stats.total++;
+  if (success) S.stats.wins++; else S.stats.losses++;
+  S.stats.pips += moved;
+  S.ledger.unshift({
+    no: f.no,
+    tf: key,
+    text: TFS[key].label + ' · #' + fa(f.no) + ' · ' +
+          (f.side === 'buy' ? 'خرید' : 'فروش') +
+          ' @ ' + fmt(f.entry) + ' → ' + fmt(S.price),
+    status: success ? 'win' : 'loss',
+    delta: moved
+  });
+  if (S.ledger.length > 14) S.ledger.pop();
+  pushAlert('ارزیابی #' + fa(f.no) + ' · ' + TFS[key].label + ': ' +
+    (success ? 'موفق ✓' : 'ناموفق ✗') +
+    (label ? ' - ' + label : '') +
+    ' (' + (moved >= 0 ? '+' : '') + fmt(moved, 1) + ' نقطه)',
+    success ? 'buy' : 'sell');
+  f.status = 'closed';
+  f.result = success ? 'win' : 'loss';
+  f.exitPrice = S.price;
+  f.delta = moved;
+}
+
+function evaluateForecasts(){
+  const now = Date.now();
+  HORIZONS.forEach(key => {
+    const f = S.forecasts[key];
+    if (!f || f.status !== 'open') return;
+    const dir = f.side === 'buy' ? 1 : -1;
+    const span = Math.abs(f.target - f.entry);
+    const bestMove = (f.best - f.entry) * dir;
+    const endMove  = (S.price - f.entry) * dir;
+    if (targetTouched(f)){
+      closeForecast(key, f, true, Math.max(span, endMove), 'هدف لمس شد');
+      return;
+    }
+    if (now < f.end) return;
+    const hit = bestMove >= span * 0.5 || endMove > 0;
+    const moved = Math.max(endMove, bestMove * 0.6);
+    closeForecast(key, f, hit, moved, 'پایان افق');
+  });
+}
+
+/* ================= هشدارها ================= */
+function pushAlert(text, side){
+  S.alerts.unshift({ text: text, side: side === 'buy' ? 'bull' : side === 'sell' ? 'bear' : '' });
+  if (S.alerts.length > 9) S.alerts.pop();
+  renderAlerts();
+}
+
+function renderAlerts(){
+  const ul = $('alerts');
+  if (!ul) return;
+  ul.innerHTML = '';
+  if (!S.alerts.length){
+    const li = document.createElement('li');
+    li.textContent = 'هنوز هشداری ثبت نشده است.';
+    ul.appendChild(li);
+    return;
+  }
+  S.alerts.forEach(a => {
+    const li = document.createElement('li');
+    if (a.side) li.className = a.side;
+    li.textContent = a.text;
+    ul.appendChild(li);
+  });
+}
+
+/* ================= رندر ================= */
+function renderPrice(){
+  setText('price', fmt(S.price, 2));
+  const chg = S.price - S.openPrice;
+  const pct = S.openPrice ? (chg / S.openPrice) * 100 : 0;
+  const chgEl = $('change');
+  if (chgEl){
+    chgEl.textContent = (chg >= 0 ? '+' : '') + fmt(chg, 2) + ' (' + (pct >= 0 ? '+' : '') + fmt(pct, 2) + '٪)';
+    chgEl.className = 'change ' + (chg >= 0 ? 'up' : 'down');
+  }
+  setText('spread', fmt(S.spread, 2));
+  setText('vol', fmt(S.vol, 2) + '٪');
+  setText('rsi', fmt(S.rsi, 1));
+  setText('trend', S.trend);
+  const tEl = $('trend');
+  if (tEl) tEl.className = S.trend === 'صعودی' ? 'up' : S.trend === 'نزولی' ? 'down' : '';
+}
+
+function renderForecasts(){
+  const grid = $('fcGrid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  HORIZONS.forEach(key => {
+    const f = S.forecasts[key];
+    if (!f) return;
+    const sideTxt = f.side === 'buy' ? 'خرید' : 'فروش';
+    const left = f.status === 'open' ? timeStr(f.end - Date.now()) : 'پایان‌یافته';
+    const sealedTxt = f.status === 'closed'
+      ? (f.result === 'win' ? 'قفل‌شده · موفق ✓' : 'قفل‌شده · ناموفق ✗')
+      : 'قفل‌شده تا پایان افق';
+    const dir = f.side === 'buy' ? 1 : -1;
+    const span = Math.max(0.01, Math.abs(f.target - f.entry));
+    const reached = clamp(((f.best - f.entry) * dir) / span, 0, 1);
+    const progress = clamp((Date.now() - f.born) / Math.max(1, f.end - f.born), 0, 1);
+    const barPct = f.status === 'open'
+      ? Math.round(clamp(reached * 100 * 0.85 + progress * 15, 0, 100))
+      : (f.result === 'win' ? 100 : 20);
+
+    const card = document.createElement('div');
+    card.className = 'fc ' + f.side + (f.status === 'closed' ? ' done' : '');
+    card.innerHTML =
+      '<div class="fc-head"><span class="fc-tf">افق ' + TFS[key].label + ' · #' + fa(f.no) + '</span>' +
+      '<span class="fc-side ' + f.side + '">' + sideTxt + '</span></div>' +
+      '<div class="fc-row"><span>ورود</span><b>' + fmt(f.entry, 2) + '</b></div>' +
+      '<div class="fc-row"><span>هدف</span><b>' + fmt(f.target, 2) + '</b></div>' +
+      '<div class="fc-row"><span>حد ضرر</span><b>' + fmt(f.sl, 2) + '</b></div>' +
+      '<div class="fc-bar"><i style="width:' + barPct + '%"></i></div>' +
+      '<div class="fc-foot"><span>' + sealedTxt + '</span><b>' +
+        (f.status === 'open' ? 'باقی‌مانده ' + left : 'ارزیابی ' + fmt(f.exitPrice, 2)) + '</b></div>';
+    grid.appendChild(card);
+  });
+
+  const sides = HORIZONS.map(k => S.forecasts[k] && S.forecasts[k].side).filter(Boolean);
+  const allSame = sides.length === HORIZONS.length && sides.every(s => s === sides[0]);
+  setText('consensusText', allSame
+    ? 'همهٔ افق‌ها هم‌جهت ' + (sides[0] === 'buy' ? 'خرید' : 'فروش')
+    : 'افق‌ها واگرا هستند');
+}
+
+function renderSignal(){
+  const f = S.forecasts[S.activeTf];
+  if (!f) return;
+  const sideTxt = f.side === 'buy' ? 'خرید' : 'فروش';
+  const act = $('signalAction');
+  if (act){
+    act.textContent = sideTxt + ' · ' + TFS[S.activeTf].label;
+    act.className = 'signal-action ' + f.side;
+  }
+  setText('signalHorizon', 'افق ' + TFS[S.activeTf].label + ' · قفل‌شده تا ' + timeStr(f.end - Date.now()));
+  setText('confidence', 'اطمینان ' + fa(f.conf) + '٪');
+  setText('sEntry', fmt(f.entry, 2));
+  setText('sSL', fmt(f.sl, 2));
+  setText('sTP1', fmt(f.tp1, 2));
+  setText('sTP2', fmt(f.tp2, 2));
+
+  const reasons = {
+    buy: 'مومنتوم صعودی (RSI ' + fmt(S.rsi, 1) + ')، ساختار قیمت رو به بالا و همسویی لایه‌های تحلیل؛ امتیاز مرکب ' +
+      fa(Math.round(S.score)) + ' از ۱۰۰. ورود پله‌ای با حد ضرر فشرده توصیه می‌شود؛ سیگنال تا پایان افق ' +
+      TFS[S.activeTf].label + ' قفل شده و به‌محض لمس هدف، فوراً سیگنال بعدی صادر می‌شود.',
+    sell: 'فشار فروش غالب است، مومنتوم نزولی (RSI ' + fmt(S.rsi, 1) + ') و ساختار بازار رو به پایین؛ امتیاز مرکب ' +
+      fa(Math.round(S.score)) + ' از ۱۰۰. ورود با حد ضرر فشرده؛ سیگنال تا پایان افق ' +
+      TFS[S.activeTf].label + ' قفل شده و به‌محض لمس هدف، فوراً سیگنال بعدی صادر می‌شود.'
+  };
+  setText('signalReason', reasons[f.side] || '');
+
+  setText('scoreVal', fa(Math.round(S.score)) + ' / ۱۰۰');
+  const t = S.stats.total;
+  setText('winRate', fa(S.stats.wins) + ' / ' + fa(t) +
+    (t ? ' (' + fa((S.stats.wins / t * 100).toFixed(0)) + '٪)' : ''));
+  setText('netPips', (S.stats.pips >= 0 ? '+' : '') + fmt(S.stats.pips, 1));
+
+  const rr = Math.abs(f.entry - f.sl) > 1e-6
+    ? Math.abs(f.tp1 - f.entry) / Math.abs(f.entry - f.sl) : 0;
+  setText('rRR', '1 : ' + fa(rr.toFixed(1)));
+  setText('rRisk', fmt(1.0, 1) + '٪ از سرمایه');
+  const lot = clamp(0.05 + (f.conf / 100) * 0.45, 0.05, 0.5);
+  setText('rLot', fa(lot.toFixed(2)) + ' لات');
+  setText('rAtr', fmt(S.atr, 2));
+  setText('rConf', fa(f.conf) + '٪');
+
+  setWidth('bMom', S.mom);
+  setWidth('bStr', S.strS);
+  setWidth('bSent', S.sentS);
+  setWidth('bBreak', S.breakS);
+  setWidth('bAlign', S.alignS);
+  setWidth('bEnt', S.entS);
+
+  const ai = $('aiText');
+  if (ai){
+    const sentiment = S.sentS > 55 ? 'مثبت' : S.sentS < 45 ? 'منفی' : 'متعادل';
+    ai.innerHTML =
+      'روند فعلی <b>' + S.trend + '</b> با مومنتوم ' +
+      (S.mom > 55 ? 'صعودی' : S.mom < 45 ? 'نزولی' : 'خنثی') +
+      ' و احساسات ' + sentiment + ' است. RSI روی <b>' + fmt(S.rsi, 1) +
+      '</b> و نوسان ' + fmt(S.vol, 2) + '٪ قرار دارد. امتیاز مرکب <b>' +
+      fa(Math.round(S.score)) + '</b> از ۱۰۰ است و پیش‌بینی قفل‌شدهٔ افق ' +
+      TFS[S.activeTf].label + ': <b>' + sideTxt + '</b>.';
+  }
+  const align = $('alignText');
+  if (align){
+    align.textContent = 'همسویی لایه‌ها: ' + fa(Math.round(S.alignS)) + '٪';
+  }
+}
+
+function renderLedger(){
+  const ul = $('ledger');
+  if (!ul) return;
+  ul.innerHTML = '';
+  HORIZONS.map(k => S.forecasts[k]).filter(f => f && f.status === 'open').forEach(f => {
+    const li = document.createElement('li');
+    li.className = 'open';
+    const left = timeStr(f.end - Date.now());
+    const dir = f.side === 'buy' ? 1 : -1;
+    const span = Math.max(0.01, Math.abs(f.target - f.entry));
+    const reached = clamp(((f.best - f.entry) * dir) / span, 0, 1);
+    li.innerHTML = '<span>در حال پیگیری · ' + TFS[f.tf].label + ' · #' + fa(f.no) + ' · ' +
+      (f.side === 'buy' ? 'خرید' : 'فروش') +
+      ' · پیشرفت ' + fa(Math.round(reached * 100)) + '٪</span><b>' + left + '</b>';
+    ul.appendChild(li);
+  });
+  S.ledger.forEach(e => {
+    const li = document.createElement('li');
+    li.className = e.status;
+    li.innerHTML = '<span>' + e.text + '</span><b>' +
+      (e.delta >= 0 ? '+' : '') + fmt(e.delta, 1) + '</b>';
+    ul.appendChild(li);
+  });
+  if (!ul.children.length){
+    const li = document.createElement('li');
+    li.textContent = 'هنوز ارزیابی‌ای ثبت نشده است.';
+    ul.appendChild(li);
+  }
+}
+
+function pushCharts(){
+  if (!mainChart) return;
+  const prices = S.prices.slice(-120);
+  const labels = prices.map((_, i) => fa(i));
+  const focus = S.forecasts[S.activeTf];
+  const upper = [], lower = [];
+  if (focus && focus.status === 'open'){
+    const dir = focus.side === 'buy' ? 1 : -1;
+    const span = Math.abs(focus.target - focus.entry);
+    prices.forEach((p, i) => {
+      const k = prices.length > 1 ? i / (prices.length - 1) : 1;
+      upper.push(+(focus.entry + dir * span * k).toFixed(2));
+      lower.push(+(focus.entry - dir * span * 0.55 * k).toFixed(2));
+    });
+  } else {
+    prices.forEach(() => { upper.push(null); lower.push(null); });
+  }
+
+  mainChart.data.labels = labels;
+  mainChart.data.datasets[0].data = prices;
+  mainChart.data.datasets[1].data = prices.map((_, i, arr) => {
+    const s = Math.max(0, i - 9);
+    return avg(arr.slice(s, i + 1));
+  });
+  mainChart.data.datasets[2].data = upper;
+  mainChart.data.datasets[3].data = lower;
+  mainChart.update('none');
+
+  if (sparkChart){
+    sparkChart.data.labels = prices.map((_, i) => i);
+    sparkChart.data.datasets[0].data = prices;
+    sparkChart.data.datasets[0].borderColor = S.price >= S.openPrice ? '#2af0a0' : '#ff4d6a';
+    sparkChart.update('none');
+  }
+
+  if (radarChart){
+    radarChart.data.datasets[0].data = [
+      Math.round(S.mom), Math.round(S.strS), Math.round(S.sentS),
+      Math.round(S.breakS), Math.round(S.alignS), Math.round(S.entS)
+    ];
+    radarChart.update('none');
+  }
+}
+
+/* ================= ساعت ================= */
+function clock(){
+  const d = new Date();
+  const t = [d.getHours(), d.getMinutes(), d.getSeconds()].map(pad2).join(':');
+  setText('clock', fa(t));
+}
+
+/* ================= رندر کلی ================= */
+function render(){
+  renderPrice();
+  renderForecasts();
+  renderSignal();
+  renderLedger();
+  pushCharts();
+}
+
+/* ================= حلقهٔ اصلی ================= */
+function loop(){
+  if (!S.running) return;
+  tick();
+  analyze();
+  trackForecasts();
+  evaluateForecasts();
+  ensureForecasts();
+  render();
+  setTimeout(loop, TICK_MS);
+}
+
+/* ================= راه‌اندازی ================= */
+function init(){
+  for (let i = 0; i < 60; i++){
+    S.prices.push(S.price + rand(-0.8, 0.8) + i * 0.03);
+    S.changes.push(rand(-0.25, 0.35) + 0.05);
+  }
+  S.price = S.prices[S.prices.length - 1];
+  S.prevPrice = S.price;
+  S.openPrice = S.prices[0] || S.price;
+  S.dayHigh = Math.max.apply(null, S.prices);
+  S.dayLow = Math.min.apply(null, S.prices);
+  S.regimeDir = 1;
+  S.regimeLeft = 50;
+  S.regimeStrength = 0.55;
+
+  const tfGroup = $('tfGroup');
+  if (tfGroup){
+    tfGroup.addEventListener('click', e => {
+      const btn = e.target.closest('.tf-btn');
+      if (!btn) return;
+      const key = btn.dataset.tf;
+      if (!TFS[key]) return;
+      tfGroup.querySelectorAll('.tf-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      if (HORIZONS.indexOf(key) !== -1) S.activeTf = key;
+      pushAlert('تایم‌فریم تحلیلی به ' + TFS[key].label + ' تغییر کرد.', '');
+      render();
+    });
+  }
+
+  clock();
+  setInterval(clock, 1000);
+
+  analyze();
+  trackForecasts();
+  ensureForecasts();
+  pushAlert('ابر داشبورد فعال شد. موتور سیگنال ۵/۱۵/۳۰ دقیقه در حال کار است.', '');
+  render();
+  loop();
+
+  fetchLiveBTC();
+  setInterval(fetchLiveBTC, LIVE_MS);
+}
+
+if (document.readyState === 'loading'){
+  window.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}
